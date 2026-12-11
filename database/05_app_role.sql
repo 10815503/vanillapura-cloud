@@ -16,7 +16,10 @@ SELECT format('CREATE ROLE vanillapura_app WITH LOGIN PASSWORD %L', :'app_passwo
 WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'vanillapura_app')
 \gexec
 
-SELECT format('ALTER ROLE vanillapura_app WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD %L', :'app_password')
+-- A new role is already NOSUPERUSER, NOCREATEDB and NOCREATEROLE by default.
+-- Only the password is re-set here: on Azure the admin is not a superuser,
+-- and PostgreSQL 16 lets only superusers name the SUPERUSER attribute.
+SELECT format('ALTER ROLE vanillapura_app WITH LOGIN PASSWORD %L', :'app_password')
 \gexec
 
 SELECT format('GRANT CONNECT ON DATABASE %I TO vanillapura_app', current_database())
