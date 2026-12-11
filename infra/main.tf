@@ -206,12 +206,20 @@ resource "azurerm_key_vault_secret" "this" {
 # ---------------------------------------------------------------------------
 # Azure Container Apps
 # ---------------------------------------------------------------------------
+# A workload-profiles environment (Consumption profile, still scales to zero).
+# Without a workload profile, Azure now creates an "express" environment,
+# which does not support Key Vault references for secrets.
 resource "azurerm_container_app_environment" "this" {
-  name                       = "cae-${var.name_prefix}-${local.suffix}"
+  name                       = "cae-${var.name_prefix}-wp-${local.suffix}"
   location                   = local.location
   resource_group_name        = data.azurerm_resource_group.app.name
   log_analytics_workspace_id = azurerm_log_analytics_workspace.this.id
   tags                       = var.tags
+
+  workload_profile {
+    name                  = "Consumption"
+    workload_profile_type = "Consumption"
+  }
 }
 
 resource "azurerm_container_app" "app" {
@@ -219,6 +227,7 @@ resource "azurerm_container_app" "app" {
   resource_group_name          = data.azurerm_resource_group.app.name
   container_app_environment_id = azurerm_container_app_environment.this.id
   revision_mode                = "Single"
+  workload_profile_name        = "Consumption"
   tags                         = var.tags
 
   identity {

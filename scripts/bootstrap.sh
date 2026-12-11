@@ -64,6 +64,16 @@ az identity federated-credential create --name github-main --identity-name "$IDE
   --issuer https://token.actions.githubusercontent.com \
   --subject "repo:${GITHUB_REPO}:ref:refs/heads/main" \
   --audiences api://AzureADTokenExchange --output none
+# GitHub can also send the subject with immutable owner and repo IDs
+# (repo:owner@ownerId/repo@repoId:...), so trust that form as well.
+IDS=$(curl -fsSL "https://api.github.com/repos/${GITHUB_REPO}" | jq -r '"\(.owner.id) \(.id)"' 2>/dev/null || true)
+if [ -n "$IDS" ] && [ "$IDS" != "null null" ]; then
+  read -r OWNER_ID REPO_ID <<<"$IDS"
+  az identity federated-credential create --name github-main-ids --identity-name "$IDENTITY" -g "$STATE_RG" \
+    --issuer https://token.actions.githubusercontent.com \
+    --subject "repo:${GITHUB_REPO%%/*}@${OWNER_ID}/${GITHUB_REPO##*/}@${REPO_ID}:ref:refs/heads/main" \
+    --audiences api://AzureADTokenExchange --output none
+fi
 
 echo "5/6 Granting least-privilege roles (waiting 30s for the identity to appear in Entra ID)"
 sleep 30
