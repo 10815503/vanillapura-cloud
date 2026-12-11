@@ -235,11 +235,12 @@ resource "azurerm_container_app" "app" {
     identity_ids = [azurerm_user_assigned_identity.app.id]
   }
 
-  # Pulled from Key Vault at runtime with the app's managed identity
+  # Stored as an encrypted Container Apps secret. (A Key Vault reference would be
+  # preferred, but Azure rejects it with ExpressKeyVaultSecretsNotSupported in this
+  # subscription.) The same value is also kept in Key Vault for the pipeline.
   secret {
-    name                = "db-connection"
-    key_vault_secret_id = azurerm_key_vault_secret.this["db-connection-string"].versionless_id
-    identity            = azurerm_user_assigned_identity.app.id
+    name  = "db-connection"
+    value = local.secrets["db-connection-string"]
   }
 
   secret {
