@@ -1,0 +1,5 @@
+# Copy to terraform.tfvars for a local run (terraform.tfvars is git-ignored).
+resource_group_name = "rg-vanillapura"
+container_image     = "ghcr.io/<github-owner>/<repo>:latest"
+# name_prefix           = "vp"
+# sync_interval_minutes = 60

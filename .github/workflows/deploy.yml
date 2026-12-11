@@ -1,0 +1,175 @@
+# Deploy: every push to main is tested, packaged, provisioned and deployed.
+#   1. CI           - database tests, build, image scan, terraform validate
+#   2. Image        - build and push the container to GitHub Container Registry
+#   3. Infrastructure - terraform apply (signs in to Azure with OIDC, no stored secret)
+#   4. Database     - create/upgrade the schema and the least-privilege app role
+#   5. Smoke test   - check the live app end to end
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md", "docs/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+env:
+  ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+  ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+  ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+  ARM_USE_OIDC: "true"
+
+jobs:
+  ci:
+    name: CI
+    uses: ./.github/workflows/ci.yml
+
+  image:
+    name: Build and push image
+    needs: ci
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.name.outputs.image }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: name
+        run: echo "image=ghcr.io/${GITHUB_REPOSITORY,,}:${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push
+        run: |
+          docker build -t "${{ steps.name.outputs.image }}" app
+          docker push "${{ steps.name.outputs.image }}"
+
+  infrastructure:
+    name: Terraform apply
+    needs: image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write   # lets the job request an OIDC token for Azure
+    outputs:
+      app_url: ${{ steps.out.outputs.app_url }}
+      key_vault: ${{ steps.out.outputs.key_vault }}
+      pg_server: ${{ steps.out.outputs.pg_server }}
+      pg_fqdn: ${{ steps.out.outputs.pg_fqdn }}
+      pg_user: ${{ steps.out.outputs.pg_user }}
+      pg_db: ${{ steps.out.outputs.pg_db }}
+    defaults:
+      run:
+        working-directory: infra
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.9.8
+          terraform_wrapper: false
+      - name: terraform init
+        run: |
+          terraform init -input=false \
+            -backend-config="resource_group_name=${{ vars.TF_STATE_RESOURCE_GROUP }}" \
+            -backend-config="storage_account_name=${{ vars.TF_STATE_STORAGE_ACCOUNT }}" \
+            -backend-config="container_name=tfstate" \
+            -backend-config="key=vanillapura.tfstate"
+      - name: terraform plan
+        run: |
+          terraform plan -input=false -out=tfplan \
+            -var="resource_group_name=${{ vars.AZURE_RESOURCE_GROUP }}" \
+            -var="container_image=${{ needs.image.outputs.image }}"
+      - name: terraform apply
+        run: terraform apply -input=false -auto-approve tfplan
+      - id: out
+        name: Read outputs
+        run: |
+          {
+            echo "app_url=$(terraform output -raw app_url)"
+            echo "key_vault=$(terraform output -raw key_vault_name)"
+            echo "pg_server=$(terraform output -raw postgres_server_name)"
+            echo "pg_fqdn=$(terraform output -raw postgres_fqdn)"
+            echo "pg_user=$(terraform output -raw postgres_admin_user)"
+            echo "pg_db=$(terraform output -raw postgres_database)"
+          } >> "$GITHUB_OUTPUT"
+
+  database:
+    name: Set up database
+    needs: infrastructure
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      RG: ${{ vars.AZURE_RESOURCE_GROUP }}
+      KV: ${{ needs.infrastructure.outputs.key_vault }}
+      PG_SERVER: ${{ needs.infrastructure.outputs.pg_server }}
+      RULE: gh-runner-${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Open the database firewall to this runner only
+        run: |
+          IP=$(curl -s https://api.ipify.org)
+          az postgres flexible-server firewall-rule create -g "$RG" -n "$PG_SERVER" \
+            --rule-name "$RULE" --start-ip-address "$IP" --end-ip-address "$IP" --output none
+      - name: Run scripts/db-setup.sh
+        run: |
+          secret() { az keyvault secret show --vault-name "$KV" --name "$1" --query value -o tsv; }
+          PGPASSWORD=$(secret postgres-admin-password);        echo "::add-mask::$PGPASSWORD"
+          APP_DB_PASSWORD=$(secret app-db-password);           echo "::add-mask::$APP_DB_PASSWORD"
+          DEMO_STAFF_PASSWORD=$(secret demo-staff-password);   echo "::add-mask::$DEMO_STAFF_PASSWORD"
+          DEMO_LEADERSHIP_PASSWORD=$(secret demo-leadership-password); echo "::add-mask::$DEMO_LEADERSHIP_PASSWORD"
+          export PGPASSWORD APP_DB_PASSWORD DEMO_STAFF_PASSWORD DEMO_LEADERSHIP_PASSWORD
+          export PGHOST="${{ needs.infrastructure.outputs.pg_fqdn }}"
+          export PGUSER="${{ needs.infrastructure.outputs.pg_user }}"
+          export PGDATABASE="${{ needs.infrastructure.outputs.pg_db }}"
+          scripts/db-setup.sh
+      - name: Close the database firewall
+        if: always()
+        run: |
+          az postgres flexible-server firewall-rule delete -g "$RG" -n "$PG_SERVER" \
+            --rule-name "$RULE" --yes --output none || true
+
+  smoke-test:
+    name: Smoke test the live app
+    needs: [infrastructure, database]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Run tests/smoke-test.sh
+        env:
+          KV: ${{ needs.infrastructure.outputs.key_vault }}
+          APP_URL: ${{ needs.infrastructure.outputs.app_url }}
+        run: |
+          DEMO_STAFF_PASSWORD=$(az keyvault secret show --vault-name "$KV" --name demo-staff-password --query value -o tsv)
+          DEMO_LEADERSHIP_PASSWORD=$(az keyvault secret show --vault-name "$KV" --name demo-leadership-password --query value -o tsv)
+          echo "::add-mask::$DEMO_STAFF_PASSWORD"; echo "::add-mask::$DEMO_LEADERSHIP_PASSWORD"
+          export DEMO_STAFF_PASSWORD DEMO_LEADERSHIP_PASSWORD
+          tests/smoke-test.sh "$APP_URL"
+      - name: Summary
+        if: success()
+        run: |
+          echo "### Deployed :rocket:" >> "$GITHUB_STEP_SUMMARY"
+          echo "App: ${{ needs.infrastructure.outputs.app_url }}" >> "$GITHUB_STEP_SUMMARY"
