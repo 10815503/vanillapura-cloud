@@ -124,8 +124,8 @@ jobs:
       - name: Open the database firewall to this runner only
         run: |
           IP=$(curl -s https://api.ipify.org)
-          az postgres flexible-server firewall-rule create -g "$RG" -n "$PG_SERVER" \
-            --rule-name "$RULE" --start-ip-address "$IP" --end-ip-address "$IP" --output none
+          az postgres flexible-server firewall-rule create -g "$RG" --server-name "$PG_SERVER" \
+            --name "$RULE" --start-ip-address "$IP" --end-ip-address "$IP" --output none
       - name: Run scripts/db-setup.sh
         run: |
           secret() { az keyvault secret show --vault-name "$KV" --name "$1" --query value -o tsv; }
@@ -141,8 +141,8 @@ jobs:
       - name: Close the database firewall
         if: always()
         run: |
-          az postgres flexible-server firewall-rule delete -g "$RG" -n "$PG_SERVER" \
-            --rule-name "$RULE" --yes --output none || true
+          az postgres flexible-server firewall-rule delete -g "$RG" --server-name "$PG_SERVER" \
+            --name "$RULE" --yes --output none || true
 
   smoke-test:
     name: Smoke test the live app
