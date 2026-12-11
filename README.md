@@ -37,7 +37,7 @@ The app itself was first built for my IT capstone. For this class I built the cl
 
 ## 3. Architecture
 
-![Architecture diagram](docs/architecture.png)
+![Architecture diagram](docs/screenshots/architecture.png)
 
 1. A push to `main` runs the **CI** checks, builds the container image and pushes it to GHCR.
 2. GitHub Actions signs in to Azure as a managed identity through **OIDC** (no stored password) and runs `terraform apply`.
